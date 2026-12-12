@@ -19,6 +19,8 @@ class VLEEvent(BaseModel):
 
 # ---- input: one assessment submission ----
 class AssessmentSubmission(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     date_submitted: int  # day student submitted
     score: float  # 0-100
     assessment_type: str  # "TMA", "CMA", or "Exam"
