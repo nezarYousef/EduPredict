@@ -1,0 +1,91 @@
+name: Final image audit
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/final-image-audit.yml
+      - .github/scripts/image_audit.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: final-image-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      urgent: ${{ steps.summary.outputs.urgent }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Build and inventory the runtime image
+        run: |
+          mkdir -p evidence
+          docker build --pull  -t audit:local deliverable
+          docker run --rm --network none --read-only --cap-drop ALL --entrypoint python audit:local \
+            -m pip list --disable-pip-version-check --format=json > evidence/installed.json
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo copy docker-daemon:audit:local "oci:$RUNNER_TEMP/image:final"
+          skopeo inspect --raw "oci:$RUNNER_TEMP/image:final" | sha256sum | awk '{print "sha256:" $1}' > evidence/digest
+          # The manifest resolved for the scan must match the digest recorded above.
+          jq -er '.manifests | select(length == 1) | .[0].digest' "$RUNNER_TEMP/image/index.json" | cmp - evidence/digest
+
+      - name: Scan the final OCI image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          input: ${{ runner.temp }}/image
+          scanners: vuln
+          vuln-type: os,library
+          list-all-pkgs: 'true'
+          format: json
+          output: evidence/trivy.json
+          cache: 'false'
+
+      - name: Compare installed distributions with GitHub's default-branch SBOM
+        id: summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" > evidence/github-sbom.json
+          python .github/scripts/image_audit.py
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: image-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+
+  notify:
+    needs: scan
+    if: always() && github.event_name == 'schedule' && (needs.scan.result == 'failure' || needs.scan.outputs.urgent == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: Route scan failures and high or critical findings to Nizar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title='Triage the weekly final-image audit'
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="Inspect the [scan summary and evidence]($url). Review high/critical findings and fixed versions, or restore scan coverage if the job failed."
+          issue=$(gh issue list -R "$GITHUB_REPOSITORY" --assignee nezarYousef --search "$title in:title" --json number,title --jq '.[] | select(.title == "Triage the weekly final-image audit") | .number' | head -1)
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" -R "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --assignee nezarYousef --title "$title" --body "$body"
+          fi
