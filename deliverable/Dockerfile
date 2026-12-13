@@ -6,7 +6,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     EDUPREDICT_ALLOW_DATABASE_WRITES=false
 
+# Refresh installed Bookworm packages covered by the five reviewed Debian advisories.
 RUN apt-get update \
+    && apt-get install -y --only-upgrade --no-install-recommends \
+        bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
+        libc-bin libc6 libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
     && apt-get install --no-install-recommends -y libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin edupredict
