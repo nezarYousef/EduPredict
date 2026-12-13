@@ -1,0 +1,169 @@
+name: Combined Bookworm verification
+on:
+  push:
+    branches: [codex/combined-bookworm-validation]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: final-image-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      urgent: ${{ steps.summary.outputs.urgent }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b2688e1aa6c842e5afdd83baee760cc68046a3c0
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and inventory the runtime image
+        run: |
+          mkdir -p evidence
+          docker build --pull  -t audit:local deliverable
+          docker run --rm --network none --read-only --cap-drop ALL --entrypoint python audit:local \
+            -m pip list --disable-pip-version-check --format=json > evidence/installed.json
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo copy docker-daemon:audit:local "oci:$RUNNER_TEMP/image:final"
+          skopeo inspect --raw "oci:$RUNNER_TEMP/image:final" | sha256sum | awk '{print "sha256:" $1}' > evidence/digest
+          # The manifest resolved for the scan must match the digest recorded above.
+          jq -er '.manifests | select(length == 1) | .[0].digest' "$RUNNER_TEMP/image/index.json" | cmp - evidence/digest
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11.9'
+      - name: Compare exact final-image predictions with LightGBM 4.3.0
+        env:
+          OMP_NUM_THREADS: '1'
+        run: |
+          sed 's/lightgbm==4.6.0/lightgbm==4.3.0/' deliverable/requirements.txt > /tmp/reference-requirements.txt
+          pip install -q -r /tmp/reference-requirements.txt -r deliverable/requirements-dev.txt
+          python - <<'PY'
+          import json, runpy
+          audit = runpy.run_path("deliverable/tests/verify_refactor_equivalence.py")
+          model = audit["current"]
+          cases = audit["cases"]
+          assert len(cases) == 120
+          rows = [[req.model_dump(),float(model.model.predict_proba(model._build_features(req))[0][1]).hex(),model.predict(req).model_dump()] for req in cases]
+          with open("/tmp/reference.json","w") as out:
+              json.dump([rows, audit["batch"].model_dump(), model.predict_batch(audit["batch"]).model_dump()],out)
+          PY
+          docker run --rm -i --read-only --network none -v /tmp/reference.json:/tmp/reference.json:ro --entrypoint python audit:local - <<'PY'
+          import json,lightgbm
+          from predictor import EduPredictor
+          from schemas import PredictRequest,BatchRequest
+          assert lightgbm.__version__ == "4.6.0"
+          rows,batch,expected_batch=json.load(open("/tmp/reference.json"))
+          model=EduPredictor()
+          for raw,score,expected in rows:
+              req=PredictRequest.model_validate(raw)
+              assert float(model.model.predict_proba(model._build_features(req))[0][1]).hex()==score
+              assert model.predict(req).model_dump()==expected
+          assert model.predict_batch(BatchRequest.model_validate(batch)).model_dump()==expected_batch
+          print("PASS: final image matched reference library on all 120 raw probabilities, complete responses and batch")
+          PY
+
+      - name: Scan the final OCI image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          input: ${{ runner.temp }}/image
+          scanners: vuln
+          vuln-type: os,library
+          list-all-pkgs: 'true'
+          format: json
+          output: evidence/trivy.json
+          cache: 'false'
+
+      - name: Compare installed distributions with GitHub's default-branch SBOM
+        id: summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" > evidence/github-sbom.json
+          python .github/scripts/image_audit.py
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: image-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+
+
+  test:
+    name: Tests and equivalence (Python 3.11.9)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The equivalence audit reads the original refactor baseline from Git.
+          fetch-depth: 0
+          ref: b2688e1aa6c842e5afdd83baee760cc68046a3c0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11.9'
+          cache: pip
+          cache-dependency-path: |
+            deliverable/requirements.txt
+            deliverable/requirements-dev.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r deliverable/requirements.txt -r deliverable/requirements-dev.txt
+
+      - name: Run full test suite
+        run: PYTHONPATH=deliverable/api python -m pytest -q deliverable/tests
+
+      - name: Run refactor equivalence audit
+        run: python deliverable/tests/verify_refactor_equivalence.py
+
+  framework-probe:
+    name: Separate framework compatibility probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The equivalence audit reads the original refactor baseline from Git.
+          fetch-depth: 0
+          ref: b2688e1aa6c842e5afdd83baee760cc68046a3c0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11.9'
+          cache: pip
+          cache-dependency-path: |
+            deliverable/requirements.txt
+            deliverable/requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          sed -e 's/fastapi==0.115.0/fastapi==0.143.0/' -e 's/pydantic==2.7.4/pydantic==2.14.0/' deliverable/requirements.txt > /tmp/framework.txt
+          echo 'starlette==1.7.0' >> /tmp/framework.txt
+          pip install -r /tmp/framework.txt -r deliverable/requirements-dev.txt
+          pip check
+
+      - name: Run full test suite
+        run: PYTHONPATH=deliverable/api python -m pytest -q deliverable/tests
+
+      - name: Run refactor equivalence audit
+        run: python deliverable/tests/verify_refactor_equivalence.py
